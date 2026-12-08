@@ -5,12 +5,22 @@ from __future__ import annotations
 import ctypes
 import datetime
 import os
+import queue
 import sys
 import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-from typing import Sequence
+from typing import Callable, Sequence
+
+try:
+    from tkinterdnd2 import DND_FILES, TkinterDnD
+
+    _HAS_TKDND = True
+except Exception:
+    DND_FILES = None
+    TkinterDnD = None
+    _HAS_TKDND = False
 
 from etykietelina.engine import (
     FileInspection,
@@ -116,7 +126,16 @@ class EtykietelinaApp:
     def __init__(self, initial_files: Sequence[str] = ()) -> None:
         _enable_dpi_awareness()
 
-        self.root = tk.Tk()
+        self._use_tkdnd = False
+        if _HAS_TKDND and TkinterDnD is not None:
+            try:
+                self.root = TkinterDnD.Tk()
+                self._use_tkdnd = True
+            except Exception:
+                self.root = tk.Tk()
+        else:
+            self.root = tk.Tk()
+
         self.root.title("Etykietelina — Łączenie etykiet PDF")
         self.root.configure(bg=BG_WINDOW)
         self.root.minsize(560, 420)
@@ -124,6 +143,9 @@ class EtykietelinaApp:
 
         self._entries: list[FileInspection] = []
         self._overrides: list[str | None] = []
+        self._pending_paths: list[str] = []
+        self._ui_queue: queue.Queue[Callable[[], None]] = queue.Queue()
+        self._closing = False
         self._busy = False
         self._dnd_cleanup = lambda: None
 
@@ -136,6 +158,7 @@ class EtykietelinaApp:
         self._setup_styles()
         self._build_ui()
         self._bind_events()
+        self.root.after(40, self._poll_ui_queue)
 
         if initial_files:
             self.root.after(50, lambda: self.add_paths(list(initial_files)))
@@ -405,8 +428,46 @@ class EtykietelinaApp:
         self.tree.bind("<Button-3>", self._on_tree_right_click)
         self.root.bind("<Delete>", lambda _e: self._on_remove_selected())
         self.root.bind("<Control-o>", lambda _e: self._on_add_clicked())
-        self._dnd_cleanup = enable_windows_file_drop(self.root, self._on_files_dropped)
+
+        if self._use_tkdnd and DND_FILES is not None:
+            # Native COM/OLE IDropTarget (tkdnd) — full multi-file drag-and-drop on Windows
+            self.root.drop_target_register(DND_FILES)
+            self.root.dnd_bind("<<Drop>>", self._on_tkdnd_drop)
+            self.root.dnd_bind("<<DropEnter>>", self._on_drop_enter)
+            self.root.dnd_bind("<<DropLeave>>", self._on_drop_leave)
+        else:
+            self._dnd_cleanup = enable_windows_file_drop(
+                self.root, self._on_files_dropped
+            )
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _poll_ui_queue(self) -> None:
+        if self._closing:
+            return
+        try:
+            while True:
+                fn = self._ui_queue.get_nowait()
+                fn()
+        except queue.Empty:
+            pass
+        if not self._closing:
+            self.root.after(40, self._poll_ui_queue)
+
+    def _on_drop_enter(self, event) -> str:
+        self.card.configure(highlightbackground=ACCENT, highlightthickness=2)
+        return getattr(event, "action", "copy")
+
+    def _on_drop_leave(self, _event) -> None:
+        self.card.configure(highlightbackground=BORDER_COLOR, highlightthickness=1)
+
+    def _on_tkdnd_drop(self, event) -> str:
+        self.card.configure(highlightbackground=BORDER_COLOR, highlightthickness=1)
+        data = getattr(event, "data", "")
+        if data:
+            paths = list(self.root.tk.splitlist(data))
+            if paths:
+                self._on_files_dropped(paths)
+        return getattr(event, "action", "copy")
 
     def _on_tree_double_click(self, event: tk.Event) -> None:
         if self._busy:
@@ -454,6 +515,7 @@ class EtykietelinaApp:
         self._refresh_summary()
 
     def _on_close(self) -> None:
+        self._closing = True
         self._dnd_cleanup()
         self.root.destroy()
 
@@ -487,6 +549,7 @@ class EtykietelinaApp:
 
     def _on_files_dropped(self, raw_paths: list[str]) -> None:
         if self._busy:
+            self._pending_paths.extend(raw_paths)
             return
         self.add_paths(raw_paths)
 
@@ -515,7 +578,7 @@ class EtykietelinaApp:
             inspected: list[FileInspection] = []
             for p in pdfs:
                 inspected.append(inspect_pdf_file(p, opts))
-            self.root.after(0, lambda: self._on_inspection_done(inspected, skipped))
+            self._ui_queue.put(lambda: self._on_inspection_done(inspected, skipped))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -530,6 +593,10 @@ class EtykietelinaApp:
             self.status_var.set(
                 self.status_var.get() + f" (pominięto {skipped_non_pdf} nie-PDF)"
             )
+        if self._pending_paths:
+            queued = self._pending_paths[:]
+            self._pending_paths.clear()
+            self.add_paths(queued)
 
     def _on_remove_selected(self) -> None:
         if self._busy:
@@ -704,10 +771,10 @@ class EtykietelinaApp:
                     large_labels_scaled=sum(1 for lb in labels if lb.size_class == "full_a4"),
                     placements=placements,
                 )
-                self.root.after(0, lambda: self._on_merge_success(result))
+                self._ui_queue.put(lambda: self._on_merge_success(result))
             except Exception as exc:
                 err_msg = str(exc)
-                self.root.after(0, lambda: self._on_merge_error(err_msg))
+                self._ui_queue.put(lambda: self._on_merge_error(err_msg))
 
         threading.Thread(target=worker, daemon=True).start()
 

@@ -8,6 +8,9 @@ from ctypes import wintypes
 from typing import Callable
 
 WM_DROPFILES = 0x0233
+WM_COPYDATA = 0x004A
+WM_COPYGLOBALDATA = 0x0049
+MSGFLT_ALLOW = 1
 GWL_WNDPROC = -4
 
 # Pointer-sized integer types safe on both 64-bit and 32-bit Windows
@@ -69,6 +72,20 @@ def enable_windows_file_drop(
     hwnd = user32.GetParent(child_hwnd) or child_hwnd
 
     shell32.DragAcceptFiles(hwnd, True)
+
+    # Allow drag-and-drop messages across integrity levels (Windows Vista+/10/11)
+    try:
+        user32.ChangeWindowMessageFilterEx.argtypes = [
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+        ]
+        user32.ChangeWindowMessageFilterEx.restype = wintypes.BOOL
+        for m in (WM_DROPFILES, WM_COPYDATA, WM_COPYGLOBALDATA):
+            user32.ChangeWindowMessageFilterEx(hwnd, m, MSGFLT_ALLOW, None)
+    except Exception:
+        pass
 
     orig_wndproc: list[int] = [0]
     restored = [False]
